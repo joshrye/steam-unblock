@@ -25,8 +25,9 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM,
-    LRESULT, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_CLASS_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WAIT_ABANDONED,
+    WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -44,6 +45,10 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Console::{
+    AttachConsole, GetConsoleMode, GetStdHandle, WriteConsoleW, ATTACH_PARENT_PROCESS,
+    STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -60,12 +65,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics,
-    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
-    LR_DEFAULTCOLOR, MF_GRAYED, MF_SEPARATOR, MF_STRING, PM_REMOVE, QS_ALLINPUT,
-    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
-    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPED,
+    MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    HICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, PM_REMOVE, QS_ALLINPUT, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    WS_OVERLAPPED,
 };
 
 const REG_IE: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -2135,12 +2141,121 @@ async fn run_proxy(
     }
 }
 
+const HELP_TEXT: &str = concat!(
+    "steam-unblock ",
+    env!("CARGO_PKG_VERSION"),
+    "\n",
+    "Local PAC proxy and TLS ClientHello splitter for Steam domains.\n\n",
+    "Usage:\n",
+    "  steam-unblock.exe [OPTION]\n\n",
+    "Options:\n",
+    "  -i, --install      Install autostart and launch in background\n",
+    "  -u, --uninstall    Stop running instance, remove autostart, and restore proxy\n",
+    "  -s, --stop         Stop the running instance\n",
+    "  -h, --help         Show this help message\n",
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliAction {
+    Run,
+    Install,
+    Uninstall,
+    Stop,
+    Help,
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    let Some(first) = iter.next() else {
+        return Ok(CliAction::Run);
+    };
+    let action = match first.as_ref() {
+        "-i" | "--install" => CliAction::Install,
+        "-u" | "--uninstall" => CliAction::Uninstall,
+        "-s" | "--stop" => CliAction::Stop,
+        "-h" | "--help" | "-?" | "/?" => CliAction::Help,
+        other => return Err(format!("Unknown option: {other}\n\n{HELP_TEXT}")),
+    };
+    if let Some(extra) = iter.next() {
+        return Err(format!("Unexpected argument: {}\n\n{HELP_TEXT}", extra.as_ref()));
+    }
+    Ok(action)
+}
+
+fn write_cli_output(text: &str, is_err: bool) -> bool {
+    let std_id = if is_err { STD_ERROR_HANDLE } else { STD_OUTPUT_HANDLE };
+    unsafe {
+        let mut h = GetStdHandle(std_id);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && GetLastError() != ERROR_ACCESS_DENIED {
+                return false;
+            }
+            h = GetStdHandle(std_id);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return false;
+            }
+        }
+        let mut mode = 0u32;
+        if GetConsoleMode(h, &mut mode) != 0 {
+            let utf16: Vec<u16> = OsStr::new(text).encode_wide().collect();
+            let mut written_total = 0usize;
+            while written_total < utf16.len() {
+                let mut written = 0u32;
+                let chunk = &utf16[written_total..];
+                let len = chunk.len().min(u32::MAX as usize) as u32;
+                if WriteConsoleW(h, chunk.as_ptr(), len, &mut written, null()) == 0 || written == 0 {
+                    return false;
+                }
+                written_total += written as usize;
+            }
+            return true;
+        }
+        use std::io::Write;
+        use std::os::windows::io::FromRawHandle;
+        let mut f = std::mem::ManuallyDrop::new(std::fs::File::from_raw_handle(h as _));
+        f.write_all(text.as_bytes()).is_ok() && f.flush().is_ok()
+    }
+}
+
+fn show_cli_message(text: &str, is_err: bool) {
+    if !write_cli_output(text, is_err) {
+        let flags = MB_OK | if is_err { MB_ICONERROR } else { MB_ICONINFORMATION };
+        unsafe {
+            MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Steam Unblock").as_ptr(), flags);
+        }
+    }
+}
+
 fn main() {
-    match std::env::args().nth(1).as_deref() {
-        Some("--install") => { let _ = install_autostart(); return; }
-        Some("--uninstall") => { uninstall_autostart(); return; }
-        Some("--stop") => { signal_stop(); return; }
-        _ => {}
+    match parse_cli_args(std::env::args()) {
+        Ok(CliAction::Run) => {}
+        Ok(CliAction::Install) => {
+            if let Err(e) = install_autostart() {
+                show_cli_message(&format!("Failed to install autostart: {e}\n"), true);
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(CliAction::Uninstall) => {
+            uninstall_autostart();
+            return;
+        }
+        Ok(CliAction::Stop) => {
+            signal_stop();
+            return;
+        }
+        Ok(CliAction::Help) => {
+            show_cli_message(HELP_TEXT, false);
+            return;
+        }
+        Err(msg) => {
+            show_cli_message(&msg, true);
+            std::process::exit(2);
+        }
     }
 
     let (_mutex, stop_event) = unsafe {
